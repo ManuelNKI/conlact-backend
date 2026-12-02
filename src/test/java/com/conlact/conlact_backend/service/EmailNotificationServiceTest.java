@@ -57,11 +57,13 @@ class EmailNotificationServiceTest {
         }
 
         @Bean @Primary EmailNotificationService emails(JavaMailSender sender, TemplateEngine templates) {
-            return new EmailNotificationService(sender, templates, true, "no-reply@example.com", "CONLAC-T", "admin@example.com");
+            return new EmailNotificationService(new SmtpEmailTransport(sender), templates, true,
+                    "no-reply@example.com", "CONLAC-T", "admin@example.com");
         }
 
         @Bean EmailNotificationService disabledEmails(JavaMailSender sender, TemplateEngine templates) {
-            return new EmailNotificationService(sender, templates, false, "no-reply@example.com", "CONLAC-T", "admin@example.com");
+            return new EmailNotificationService(new SmtpEmailTransport(sender), templates, false,
+                    "no-reply@example.com", "CONLAC-T", "admin@example.com");
         }
     }
 

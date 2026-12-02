@@ -1,23 +1,20 @@
 package com.conlact.conlact_backend.service;
 
 import com.conlact.conlact_backend.email.EmailDeliveryException;
-import com.conlact.conlact_backend.email.IEmailService;
 import com.conlact.conlact_backend.email.EmailTemplate;
+import com.conlact.conlact_backend.email.EmailTransport;
+import com.conlact.conlact_backend.email.IEmailService;
 import com.conlact.conlact_backend.email.TemplatedEmail;
 import com.conlact.conlact_backend.entity.ContactMessage;
-import jakarta.mail.internet.MimeMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.mail.javamail.JavaMailSender;
-import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.thymeleaf.TemplateEngine;
 import org.thymeleaf.context.Context;
 
-import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -25,19 +22,19 @@ import java.util.concurrent.CompletableFuture;
 @Slf4j
 @Service
 public class EmailNotificationService implements IEmailService {
-    private final JavaMailSender mailSender;
+    private final EmailTransport transport;
     private final TemplateEngine templateEngine;
     private final boolean enabled;
     private final String senderAddress;
     private final String senderName;
     private final String adminRecipient;
 
-    public EmailNotificationService(JavaMailSender mailSender, TemplateEngine templateEngine,
+    public EmailNotificationService(EmailTransport transport, TemplateEngine templateEngine,
                                     @Value("${app.mail.enabled:false}") boolean enabled,
                                     @Value("${app.mail.from:no-reply@conlact.local}") String senderAddress,
                                     @Value("${app.mail.sender-name:CONLAC-T}") String senderName,
                                     @Value("${app.mail.admin-recipient:${app.mail.from:no-reply@conlact.local}}") String adminRecipient) {
-        this.mailSender = mailSender;
+        this.transport = transport;
         this.templateEngine = templateEngine;
         this.enabled = enabled;
         this.senderAddress = senderAddress;
@@ -96,7 +93,7 @@ public class EmailNotificationService implements IEmailService {
         Objects.requireNonNull(template, "La plantilla es obligatoria");
 
         if (!enabled) {
-            throw new EmailDeliveryException("El envío de correos está deshabilitado. Configure SMTP y MAIL_ENABLED");
+            throw new EmailDeliveryException("El envío de correos está deshabilitado. Configure MAIL_ENABLED");
         }
 
         if (!code.matches("\\d{6}")) {
@@ -128,20 +125,17 @@ public class EmailNotificationService implements IEmailService {
     private void deliverEmail(TemplatedEmail email) {
         Objects.requireNonNull(email, "El correo es obligatorio");
         if (!enabled) {
-            throw new EmailDeliveryException("El envío de correos está deshabilitado. Configure SMTP y MAIL_ENABLED");
+            throw new EmailDeliveryException("El envío de correos está deshabilitado. Configure MAIL_ENABLED");
         }
         try {
             Context context = new Context(Locale.forLanguageTag("es-EC"));
             context.setVariables(email.variables());
             String html = templateEngine.process(email.template().templateName(), context);
-            MimeMessage message = mailSender.createMimeMessage();
-            MimeMessageHelper helper = new MimeMessageHelper(message, StandardCharsets.UTF_8.name());
-            helper.setFrom(senderAddress, senderName);
-            helper.setTo(email.recipient());
-            helper.setSubject(email.subject());
-            helper.setText(html, true);
-            mailSender.send(message);
+            transport.send(new EmailTransport.Message(senderAddress, senderName, email.recipient(), email.subject(), html));
             log.info("Correo enviado mediante plantilla {}", email.template());
+        } catch (EmailDeliveryException ex) {
+            log.error("Falló el envío con plantilla {}: {}", email.template(), ex.getMessage());
+            throw ex;
         } catch (Exception ex) {
             log.error("Falló el envío con plantilla {}: {}", email.template(), ex.getClass().getSimpleName());
             throw new EmailDeliveryException("No se pudo enviar el correo", ex);
