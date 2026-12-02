@@ -224,8 +224,8 @@ La colección para revisión manual está en [docs/postman/BE15_BE19.postman_col
 
 La API de testimonios también incluye aprobación, archivo, destacados opcionales, avatar y calificación de 1 a 5. Después de actualizar código sobre una base local existente, ejecutar `.\docker\repair-local-db.ps1` para aplicar la ampliación con respaldo.
 
-## Correo SMTP asíncrono (BE-24)
+## Correo transaccional (BE-24)
 
-`EmailNotificationService` usa JavaMailSender y plantillas HTML Thymeleaf para contacto y pedidos. El envío corre mediante `@Async` y devuelve un `CompletableFuture` que permite observar fallos. Por defecto está deshabilitado hasta configurar SMTP. Ver [uso, plantillas y configuración](docs/BE24_CORREO.md).
+Gmail API es el proveedor predeterminado para recuperación de contraseña, cambio de correo, pedidos y contacto. Para seleccionar el transporte anterior, configura `MAIL_PROVIDER=smtp`. El envío se activa con `MAIL_ENABLED=true` una vez configuradas las credenciales. Consulta la [guía de correo](docs/BE24_CORREO.md).
 
 El formulario de contacto ya invoca el servicio después de guardar el mensaje. Sus notificaciones se dirigen a `MAIL_ADMIN_RECIPIENT`, o a `MAIL_FROM` cuando no se configura un destinatario aparte.

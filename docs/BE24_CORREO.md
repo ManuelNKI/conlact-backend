@@ -1,6 +1,6 @@
-# BE-24 — Correo SMTP asíncrono
+# BE-24 — Correo transaccional
 
-`EmailNotificationService` implementa `IEmailService`, usa `JavaMailSender` y renderiza HTML con Thymeleaf. Es un servicio interno para contacto y pedidos; no expone un endpoint público de envío de correos.
+`EmailNotificationService` implementa `IEmailService` y renderiza HTML con Thymeleaf. Delega la entrega al puerto `EmailTransport`. `GmailApiEmailTransport` envía mensajes por HTTPS y `SmtpEmailTransport` usa `JavaMailSender`.
 
 ## Uso desde otro servicio de Spring
 
@@ -15,7 +15,7 @@ CompletableFuture<Void> delivery = emailService.sendEmail(new TemplatedEmail(
 ));
 ```
 
-La llamada se ejecuta mediante `@Async("mailTaskExecutor")` en un hilo `mail-*`. No llamar `get()` ni `join()` desde la petición HTTP: bloquearían al controlador. El llamador puede registrar `whenComplete(...)` para observar el resultado. El futuro solo termina satisfactoriamente cuando `JavaMailSender.send` termina; un fallo SMTP conserva su causa en `EmailDeliveryException`.
+La llamada se ejecuta mediante `@Async("mailTaskExecutor")` en un hilo `mail-*`. El llamador puede registrar `whenComplete(...)` para observar el resultado sin bloquear la petición HTTP. El futuro se completa cuando el proveedor acepta el mensaje o termina con `EmailDeliveryException` si el envío falla.
 
 El método debe invocarse a través del bean inyectado de Spring. Una llamada interna a un método de la misma instancia no pasa por el proxy asíncrono. Contacto/pedidos deben disparar la notificación después de confirmar la transacción de negocio, para no notificar operaciones revertidas.
 
@@ -29,17 +29,41 @@ El executor tiene 2 hilos base, máximo 4 y cola de 100 tareas. Si se satura rec
 | `CONTACT_NOTIFICATION` | Contacto al administrador | `contactName`, `contactEmail`, `message` | `phone`, `contactSubject` |
 | `ORDER_RECEIVED` | Pedido recibido al comprador | `customerName`, `orderNumber`, `total` | `actionUrl` |
 | `ORDER_STATUS` | Pago verificado o despacho | `customerName`, `orderNumber`, `status` | `message`, `actionUrl` |
+| `PASSWORD_RESET_CODE` | Recuperación de contraseña | `userName`, `resetCode`, `expirationMinutes` | |
+| `EMAIL_CHANGE_CODE` | Verificación de nuevo correo | `userName`, `verificationCode`, `newEmail`, `expirationMinutes` | |
 
-Los HTML están en `src/main/resources/templates/email`. El enum impide seleccionar rutas arbitrarias de plantillas. Se usa `th:text`, que escapa contenido, y codificación UTF-8. La solicitud copia sus variables antes de encolarse. Valida destinatario, asunto sin saltos de línea, variables obligatorias y enlaces HTTP/HTTPS. Los logs no imprimen claves SMTP, destinatarios ni contenido del mensaje.
+Los HTML están en `src/main/resources/templates/email`. El enum define las plantillas disponibles. Se usa `th:text`, que escapa contenido, y codificación UTF-8. La solicitud copia sus variables antes de encolarse. Valida el destinatario, el asunto, las variables obligatorias y los enlaces HTTP/HTTPS.
 
 ## Configuración
 
-La aplicación arranca sin proveedor configurado. `MAIL_ENABLED=false` por defecto hace que una solicitud de envío termine con error explícito, sin contactar SMTP. No significa que el correo se haya enviado.
+`MAIL_ENABLED=false` permite arrancar y desarrollar sin credenciales. Al habilitar el correo, `MAIL_PROVIDER` selecciona el transporte. Se puede guardar la configuración en el `.env` privado del backend o pasarla como variables de entorno en el hosting.
 
-Configurar las variables en `.env` para un proveedor SMTP con STARTTLS:
+### Gmail API (predeterminado)
+
+1. En el proyecto de Google Cloud del equipo, habilita Gmail API y configura la audiencia de Google Auth Platform. El permiso requerido es `https://www.googleapis.com/auth/gmail.send`. Para un proyecto externo, revisa los requisitos de publicación y verificación. En estado **Testing**, el *refresh token* para este permiso vence a los 7 días. [Permisos de Gmail](https://developers.google.com/workspace/gmail/api/auth/scopes) · [Vencimiento del token](https://developers.google.com/identity/protocols/oauth2#expiration)
+2. Crea un cliente OAuth de tipo **Web application**. Para obtener el token en [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), añade `https://developers.google.com/oauthplayground` a sus URI de redirección autorizados.
+3. En el Playground, abre la configuración, marca **Use your own OAuth credentials** y usa el ID y secreto de ese cliente. Selecciona **Server-side** y **Offline**. Ingresa el permiso `https://www.googleapis.com/auth/gmail.send`, autoriza con la cuenta remitente y elige **Exchange authorization code for tokens**. Guarda el *refresh token* como secreto del backend. Usar el cliente propio evita la revocación automática de 24 horas que aplica a los tokens del cliente del Playground.
 
 ```dotenv
 MAIL_ENABLED=true
+MAIL_PROVIDER=gmail
+MAIL_FROM=cuenta-del-equipo@gmail.com
+MAIL_FROM_NAME=CONLAC-T
+MAIL_ADMIN_RECIPIENT=operaciones@example.com
+GMAIL_CLIENT_ID=cliente-del-equipo.apps.googleusercontent.com
+GMAIL_CLIENT_SECRET=secreto-del-cliente
+GMAIL_REFRESH_TOKEN=token-de-renovacion
+```
+
+`MAIL_FROM` debe ser la cuenta que autorizó el envío o un alias habilitado en Gmail. Spring comprueba la presencia de la configuración al arrancar con Gmail habilitado. El adaptador solicita el token de acceso en el primer envío y lo reutiliza hasta poco antes de que venza. Si Gmail rechaza el envío con HTTP 401, renueva el token y repite el envío una vez. El servidor necesita salida HTTPS a `oauth2.googleapis.com` y `gmail.googleapis.com`.
+
+### SMTP
+
+Para continuar con una instalación SMTP existente, agrega `MAIL_PROVIDER=smtp` antes de actualizar el backend y conserva las credenciales SMTP. Ejemplo con STARTTLS:
+
+```dotenv
+MAIL_ENABLED=true
+MAIL_PROVIDER=smtp
 MAIL_FROM=notificaciones@tu-dominio.example
 MAIL_FROM_NAME=CONLAC-T
 SMTP_HOST=smtp.tu-proveedor.example
@@ -55,20 +79,12 @@ Para SMTP con TLS implícito, usar el puerto indicado por el proveedor (habitual
 
 El remitente debe estar permitido por el proveedor. `.env` está ignorado por Git; no incluir credenciales en código, plantillas, Postman ni commits. Este módulo no envía correos automáticamente al crear testimonios.
 
-## Integración de contacto tras unir develop
+## Flujos de envío
 
-BE-25 invoca `IEmailService.sendContactNotificationToAdmin` después de confirmar la transacción que guarda el contacto. La implementación usa `mailTaskExecutor`, la plantilla `CONTACT_NOTIFICATION` y JavaMailSender real. Una copia del mensaje evita compartir la entidad administrada por JPA con el hilo de correo. El asunto SMTP es fijo; el asunto del formulario se muestra escapado dentro del HTML.
+Contacto y pedidos generan eventos después de confirmar sus transacciones. Las notificaciones se guardan en la cola persistente (`email_outbox`), que procesa envíos pendientes y reintentos mediante el proveedor configurado. Contacto se dirige a `MAIL_ADMIN_RECIPIENT` o, si se omite, a `MAIL_FROM`.
 
-El destinatario se configura con `MAIL_ADMIN_RECIPIENT`; si se omite, se usa `MAIL_FROM`. La cuenta Gmail ya configurada puede recibir estas notificaciones sin agregar otra variable. Con correo deshabilitado se omite la notificación, sin simular una entrega exitosa. Los fallos SMTP se registran por ID/tipo de error; un rechazo al encolar tampoco invalida el contacto guardado. Los flujos de pedidos todavía deben invocar el servicio desde su integración correspondiente.
+Los códigos de recuperación de contraseña y cambio de correo se envían de forma síncrona. La operación solo puede confirmar que el código se envió después de que el proveedor acepta el mensaje.
 
 ## Verificación
 
-Las pruebas usan el proxy real de `@Async`, el mismo motor Spring/Thymeleaf del backend y un `JavaMailSender` simulado. Comprueban que el llamador continúa mientras SMTP está bloqueado, las cuatro plantillas, UTF-8, escape de HTML, copia de variables, propagación de fallos y estado deshabilitado. No se enviaron correos a destinatarios reales.
-
-El 6 de octubre de 2026 pasó la suite local completa: **185 pruebas, 0 fallos, 0 errores**, con JDK 25.0.4 y PostgreSQL 16 de Testcontainers. El servicio de correo aporta 9 casos, incluidos los 4 de renderizado parametrizado. Se excluyó únicamente `SupabaseLiveConfigurationTest`, que necesita credenciales reales y escribe en Supabase remoto.
-
-También se comprobó el arranque local de Spring en el puerto 8080 con la configuración SMTP deshabilitada por defecto. Las pruebas de entrega usan el servidor simulado; la entrega real debe verificarse después de configurar el proveedor.
-
-La integración de `develop` del 6 de octubre pasó **292 pruebas, 0 fallos, 0 errores**. Se conservaron los casos de ambas ramas y se adaptaron los contratos de las pruebas nuevas a los campos de moderación. Las integraciones fuerzan `app.mail.enabled=false` mediante propiedades dinámicas, incluso si `.env` habilita Gmail; las pruebas de correo usan JavaMailSender simulado. Se excluyó nuevamente `SupabaseLiveConfigurationTest`.
-
-Referencias: [JavaMailSender y timeouts](https://docs.spring.io/spring-boot/4.1-SNAPSHOT/reference/io/email.html), [ejecución asíncrona](https://docs.spring.io/spring-framework/reference/integration/scheduling.html), [Thymeleaf y escape de contenido](https://www.thymeleaf.org/doc/tutorials/3.1/usingthymeleaf.html).
+Las pruebas simulan Google y SMTP. Cubren selección del proveedor, formato MIME, renovación del token, fallos de entrega y plantillas. Para verificar la entrega real después de configurar el hosting, solicita un código de recuperación con una cuenta de prueba y úsalo. Envía también un formulario de contacto y comprueba que llegue al buzón administrativo y que la cola registre el envío como `SENT`.
