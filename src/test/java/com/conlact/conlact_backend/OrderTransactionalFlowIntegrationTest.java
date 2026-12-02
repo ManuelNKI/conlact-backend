@@ -21,8 +21,8 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
     private com.conlact.conlact_backend.service.OrderService orderService;
 
     @Test
-    @DisplayName("BE-31: Flujo de compra exitoso: orden creada -> reserva de stock -> webhook payphone aprobado -> confirmación de pedido y consumo de reserva")
-    void testSuccessfulOrderAndWebhookPaymentFlow() throws Exception {
+    @DisplayName("BE-31: Flujo de compra exitoso: orden creada -> reserva de stock -> verificación del pago por el administrador -> consumo de reserva")
+    void testSuccessfulOrderAndAdminPaymentFlow() throws Exception {
         // 1. Obtener stock físico inicial de la variante
         int initialStock = jdbc.queryForObject(
                 "SELECT stock FROM public.product_variants WHERE id = ?::uuid",
@@ -43,7 +43,7 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
                 "metodo_entrega", "delivery",
                 "zona_envio_id", SHIPPING_ZONE_ID,
                 "direccion_entrega", "Calle Bolívar y Guayaquil 4-50",
-                "metodo_pago", "payphone",
+                "metodo_pago", "transferencia",
                 "items", List.of(
                         Map.of("variante_id", VARIANT_ID, "cantidad", 5)
                 )
@@ -74,21 +74,11 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
         );
         assertThat(reservationStatus).isEqualTo("active");
 
-        // 4. Simular callback de Webhook PayPhone exitoso (status: Approved, statusCode: 3)
-        Map<String, Object> webhookPayload = Map.of(
-                "clientTransactionId", orderId,
-                "transactionId", "TX-PAYPHONE-998877",
-                "status", "Approved",
-                "statusCode", 3
-        );
-
-        var webhookResponse = request(HttpMethod.POST, "/api/webhooks/payphone", webhookPayload, null);
-        assertThat(webhookResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
-
-        JsonNode webhookResult = json(webhookResponse);
-        assertThat(webhookResult.path("success").asBoolean()).isTrue();
-        assertThat(webhookResult.path("order_status").asText()).isEqualTo("paid");
-        assertThat(webhookResult.path("payment_status").asText()).isEqualTo("approved");
+        // 4. El administrador verifica la transferencia y marca el pedido como pagado
+        var payResponse = request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado",
+                Map.of("nuevo_estado", "paid", "estado_anterior", "pending", "nota", "Transferencia verificada"), token);
+        assertThat(payResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(json(payResponse).path("estado_actual").asText()).isEqualTo("paid");
 
         // 5. Certificar estado final de la base de datos
         String finalOrderStatus = jdbc.queryForObject(
@@ -122,8 +112,8 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
     }
 
     @Test
-    @DisplayName("BE-31: Flujo con fallo de pasarela: orden creada -> reserva de stock -> webhook payphone rechazado -> reversión automática de inventario a stock disponible")
-    void testFailedWebhookTriggersStockRestitution() throws Exception {
+    @DisplayName("BE-31: Cancelación administrativa: orden creada -> reserva de stock -> cancelación -> reversión de inventario")
+    void testAdminCancellationTriggersStockRestitution() throws Exception {
         // 1. Obtener stock inicial
         int initialStock = jdbc.queryForObject(
                 "SELECT stock FROM public.product_variants WHERE id = ?::uuid",
@@ -140,7 +130,7 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
                         "email", "beatriz@test.com"
                 ),
                 "metodo_entrega", "pickup",
-                "metodo_pago", "payphone",
+                "metodo_pago", "transferencia",
                 "items", List.of(
                         Map.of("variante_id", VARIANT_ID, "cantidad", 10)
                 )
@@ -160,22 +150,13 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
         );
         assertThat(stockDuringHold).isEqualTo(initialStock - 10);
 
-        // 4. Simular callback de Webhook PayPhone fallido (status: Rejected, statusCode: 2)
-        Map<String, Object> failedWebhookPayload = Map.of(
-                "clientTransactionId", orderId,
-                "transactionId", "TX-FAIL-112233",
-                "status", "Rejected",
-                "statusCode", 2,
-                "message", "Tarjeta de crédito declinada por fondos insuficientes"
-        );
-
-        var webhookResponse = request(HttpMethod.POST, "/api/webhooks/payphone", failedWebhookPayload, null);
-        assertThat(webhookResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
-
-        JsonNode webhookResult = json(webhookResponse);
-        assertThat(webhookResult.path("success").asBoolean()).isTrue();
-        assertThat(webhookResult.path("order_status").asText()).isEqualTo("cancelled");
-        assertThat(webhookResult.path("payment_status").asText()).isEqualTo("rejected");
+        // 4. El administrador cancela el pedido indicando el motivo
+        var cancelResponse = request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado",
+                Map.of("nuevo_estado", "cancelled", "nota", "Cliente desistió de la compra"), token);
+        assertThat(cancelResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(json(cancelResponse).path("estado_actual").asText()).isEqualTo("cancelled");
+        assertThat(jdbc.queryForObject("SELECT payment_status FROM public.orders WHERE id = ?::uuid", String.class, orderId))
+                .isEqualTo("rejected");
 
         // 5. Certificar REVERSIÓN TOTAL de stock en la base de datos
         int restoredStock = jdbc.queryForObject(
@@ -194,18 +175,30 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
     }
 
     @Test
-    @DisplayName("BE-31: Validación de payloads mal formados en endpoint de webhooks")
-    void testWebhookPayloadValidation() throws Exception {
-        // Payload sin orden
-        var res1 = request(HttpMethod.POST, "/api/webhooks/payphone", Map.of("status", "Approved"), null);
-        assertThat(res1.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    @DisplayName("Transiciones: cancelar sin motivo y saltar la verificación del pago se rechazan")
+    void testInvalidTransitionsAreRejected() throws Exception {
+        Map<String, Object> orderPayload = Map.of(
+                "cliente", Map.of("nombre", "Cliente Transición", "cedula_ruc", "0999999999", "telefono", "0991234567"),
+                "metodo_entrega", "pickup", "metodo_pago", "transferencia",
+                "items", List.of(Map.of("variante_id", VARIANT_ID, "cantidad", 1)));
+        String orderId = json(request(HttpMethod.POST, "/api/pedidos", orderPayload, null)).path("id").asText();
 
-        // Payload con ID de orden inexistente
-        var res2 = request(HttpMethod.POST, "/api/webhooks/payphone", Map.of(
-                "clientTransactionId", UUID.randomUUID().toString(),
-                "status", "Approved"
-        ), null);
-        assertThat(res2.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado", Map.of("nuevo_estado", "preparing"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado", Map.of("nuevo_estado", "cancelled"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    @DisplayName("El método de pago payphone ya no está soportado")
+    void testPayphoneIsRejected() throws Exception {
+        Map<String, Object> orderPayload = Map.of(
+                "cliente", Map.of("nombre", "Cliente", "cedula_ruc", "0999999999", "telefono", "0991234567"),
+                "metodo_entrega", "pickup", "metodo_pago", "payphone",
+                "items", List.of(Map.of("variante_id", VARIANT_ID, "cantidad", 1)));
+        assertThat(request(HttpMethod.POST, "/api/pedidos", orderPayload, null).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(request(HttpMethod.POST, "/api/webhooks/payphone", Map.of("status", "Approved"), null).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 
     @Test
@@ -225,7 +218,7 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
                         "telefono", "0991234567"
                 ),
                 "metodo_entrega", "pickup",
-                "metodo_pago", "payphone",
+                "metodo_pago", "transferencia",
                 "items", List.of(Map.of("variante_id", VARIANT_ID, "cantidad", 6))
         );
 
@@ -297,6 +290,5 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
         JsonNode json = json(response);
         assertThat(json.path("metodo_pago").asText()).isEqualTo("transferencia");
         assertThat(json.path("estado").asText()).isEqualTo("pending");
-        assertThat(json.path("payphone_url").isNull() || json.path("payphone_url").asText().isBlank()).isTrue();
     }
 }

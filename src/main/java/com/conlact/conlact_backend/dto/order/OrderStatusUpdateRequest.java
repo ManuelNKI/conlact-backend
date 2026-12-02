@@ -15,8 +15,13 @@ public record OrderStatusUpdateRequest(
         String newStatus,
 
         @JsonProperty("notas_administrativas")
-        @JsonAlias({"administrative_notes", "notes", "notas"})
-        String administrativeNotes
+        @JsonAlias({"administrative_notes", "notes", "notas", "nota"})
+        String administrativeNotes,
+
+        /** Estado que el operador vio al decidir el cambio; si ya no coincide se responde 409. Opcional. */
+        @JsonProperty("estado_esperado")
+        @JsonAlias({"expected_status", "estado_actual", "estado_anterior"})
+        String expectedStatus
 ) {
 
     /**

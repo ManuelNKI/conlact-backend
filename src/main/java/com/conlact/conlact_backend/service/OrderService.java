@@ -11,6 +11,7 @@ import com.conlact.conlact_backend.entity.*;
 import com.conlact.conlact_backend.entity.enums.*;
 import com.conlact.conlact_backend.event.OrderEmailEvent;
 import com.conlact.conlact_backend.exception.BadRequestException;
+import com.conlact.conlact_backend.exception.ConflictException;
 import com.conlact.conlact_backend.exception.InsufficientStockException;
 import com.conlact.conlact_backend.exception.ResourceNotFoundException;
 import com.conlact.conlact_backend.repository.*;
@@ -19,11 +20,15 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
 import java.util.*;
 
@@ -46,9 +51,37 @@ public class OrderService {
     @PersistenceContext
     private final EntityManager entityManager;
 
-    @Transactional
+    /** Tiempo que se reserva el stock de un pedido pendiente (24 h, igual que el flujo previo del frontend). */
+    @Value("${app.orders.reservation-ttl-minutes:1440}")
+    private long reservationTtlMinutes = 1440;
+
     public OrderCreateResponse createOrder(OrderCreateRequest request) {
+        return createOrder(request, null);
+    }
+
+    /**
+     * Crea un pedido. Si se recibe una clave de idempotencia, un reintento con la misma clave y los mismos
+     * datos devuelve el pedido ya creado sin volver a descontar stock; con datos distintos responde 409.
+     */
+    @Transactional
+    public OrderCreateResponse createOrder(OrderCreateRequest request, String idempotencyKey) {
         log.info("Iniciando creación transaccional de pedido para cliente: {}", request.customer().name());
+
+        String key = idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey.trim();
+        if (key != null && key.length() > 100) {
+            throw new BadRequestException("La clave de idempotencia admite hasta 100 caracteres");
+        }
+        String fingerprint = key == null ? null : fingerprint(request);
+        if (key != null) {
+            Optional<Order> existing = orderRepository.findByIdempotencyKey(key);
+            if (existing.isPresent()) {
+                if (!fingerprint.equals(existing.get().getRequestFingerprint())) {
+                    throw new ConflictException("La clave de idempotencia ya fue utilizada con otros datos");
+                }
+                log.info("Reintento idempotente: se devuelve el pedido {}", existing.get().getId());
+                return toResponse(existing.get());
+            }
+        }
 
         // 1. Validar y resolver método de entrega
         DeliveryMethod deliveryMethod = parseDeliveryMethod(request.deliveryMethod());
@@ -85,7 +118,7 @@ public class OrderService {
         List<OrderItem> orderItems = new ArrayList<>();
         List<InventoryReservation> reservations = new ArrayList<>();
         BigDecimal subtotal = BigDecimal.ZERO;
-        OffsetDateTime expiresAt = OffsetDateTime.now().plusMinutes(15);
+        OffsetDateTime expiresAt = OffsetDateTime.now().plusMinutes(reservationTtlMinutes);
 
         for (OrderCreateRequest.OrderItemRequest itemReq : request.items()) {
             ProductVariant variant = productVariantRepository.findById(itemReq.variantId())
@@ -98,6 +131,12 @@ public class OrderService {
             Product product = variant.getProduct();
             if (product == null || product.getStatus() != ProductStatus.published) {
                 throw new BadRequestException("El producto correspondiente a la variante '" + variant.getPresentationName() + "' no se encuentra publicado");
+            }
+
+            if (itemReq.unitPrice() != null && itemReq.unitPrice().compareTo(variant.getPrice()) != 0) {
+                throw new ConflictException(String.format(
+                        "Cambió el precio de '%s - %s'. Actualiza el carrito antes de confirmar",
+                        product.getName(), variant.getPresentationName()));
             }
 
             int requestedQuantity = itemReq.quantity();
@@ -157,6 +196,8 @@ public class OrderService {
                 .paymentStatus(PaymentStatus.pending)
                 .status(OrderStatus.pending)
                 .expiresAt(expiresAt)
+                .idempotencyKey(key)
+                .requestFingerprint(fingerprint)
                 .administrativeNotes(request.clientNotes() != null && !request.clientNotes().isBlank()
                         ? request.clientNotes().trim() : null)
                 .build();
@@ -238,12 +279,6 @@ public class OrderService {
     }
 
     private OrderCreateResponse toResponse(Order order) {
-        String payphoneUrl = null;
-        if (order.getPaymentMethod() == PaymentMethod.payphone) {
-            String shortId = order.getId().toString().replace("-", "").substring(0, 10);
-            payphoneUrl = "https://pay.payphone.com.ec/pay?id=tx_" + shortId;
-        }
-
         return OrderCreateResponse.builder()
                 .id(order.getId())
                 .orderNumber(order.getOrderNumber())
@@ -251,8 +286,7 @@ public class OrderService {
                 .shippingCost(order.getShippingCost())
                 .total(order.getTotal())
                 .status(order.getStatus().name())
-                .paymentMethod(order.getPaymentMethod() == PaymentMethod.payphone ? "payphone" : "transferencia")
-                .payphoneUrl(payphoneUrl)
+                .paymentMethod("transferencia")
                 .expiresAt(order.getExpiresAt())
                 .build();
     }
@@ -269,11 +303,24 @@ public class OrderService {
         OrderStatus currentStatus = order.getStatus();
         OrderStatus targetStatus = OrderStatusUpdateRequest.parseStatus(request.newStatus());
 
+        if (request.expectedStatus() != null && !request.expectedStatus().isBlank()
+                && OrderStatusUpdateRequest.parseStatus(request.expectedStatus()) != currentStatus) {
+            throw new ConflictException("Otro operador cambió el pedido (estado actual: '" + currentStatus.name()
+                    + "'). Actualiza su estado antes de continuar");
+        }
+
         if (currentStatus == targetStatus) {
             throw new BadRequestException("El pedido ya se encuentra en el estado '" + targetStatus.name() + "'");
         }
 
         validateStateTransition(currentStatus, targetStatus);
+        validateDeliveryRules(order, currentStatus, targetStatus);
+
+        if (targetStatus == OrderStatus.cancelled
+                && (request.administrativeNotes() == null || request.administrativeNotes().isBlank())) {
+            throw new BadRequestException(
+                    "Indica el motivo de cancelación y, si corresponde, cómo se coordinará el reembolso");
+        }
 
         String previousStatusStr = currentStatus.name();
         String targetStatusStr = targetStatus.name();
@@ -294,7 +341,7 @@ public class OrderService {
                         : notes);
             }
 
-            if (targetStatus == OrderStatus.paid || targetStatus == OrderStatus.preparing) {
+            if (targetStatus == OrderStatus.paid) {
                 handlePaymentAndReservationConsumption(order);
             }
 
@@ -346,22 +393,33 @@ public class OrderService {
 
     /**
      * Valida que la transición respete la máquina de estados de negocio:
-     * PENDIENTE -> PAGADO -> EN_PREPARACION -> ENVIADO -> ENTREGADO (o CANCELADO desde cualquier estado activo)
+     * PENDIENTE -> PAGADO -> EN_PREPARACION -> ENVIADO -> ENTREGADO (CANCELADO hasta antes del envío)
      */
     private void validateStateTransition(OrderStatus current, OrderStatus target) {
         boolean isValid = switch (current) {
-            case pending -> (target == OrderStatus.paid || target == OrderStatus.preparing || target == OrderStatus.cancelled);
+            case pending -> (target == OrderStatus.paid || target == OrderStatus.cancelled);
             case paid -> (target == OrderStatus.preparing || target == OrderStatus.cancelled);
-            case preparing -> (target == OrderStatus.shipped || target == OrderStatus.cancelled);
-            case shipped -> (target == OrderStatus.completed || target == OrderStatus.cancelled);
+            case preparing -> (target == OrderStatus.shipped || target == OrderStatus.completed || target == OrderStatus.cancelled);
+            case shipped -> target == OrderStatus.completed;
             case completed, cancelled -> false; // Estados terminales
         };
 
         if (!isValid) {
             throw new BadRequestException(String.format(
-                    "Transición de estado no válida: no se puede cambiar de '%s' a '%s'. La secuencia válida es PENDIENTE -> PAGADO -> EN_PREPARACION -> ENVIADO -> ENTREGADO (o CANCELADO desde cualquier estado activo)",
+                    "Transición de estado no válida: no se puede cambiar de '%s' a '%s'. La secuencia válida es PENDIENTE -> PAGADO -> EN_PREPARACION -> ENVIADO -> ENTREGADO (CANCELADO hasta antes del envío)",
                     current.name(), target.name()
             ));
+        }
+    }
+
+    /** Un retiro en planta no se envía; un envío a domicilio debe marcarse como enviado antes de entregarse. */
+    private void validateDeliveryRules(Order order, OrderStatus current, OrderStatus target) {
+        if (target == OrderStatus.shipped && order.getDeliveryMethod() == DeliveryMethod.pickup) {
+            throw new BadRequestException("Un retiro en planta pasa de preparación a entregado; no puede marcarse como enviado");
+        }
+        if (target == OrderStatus.completed && current == OrderStatus.preparing
+                && order.getDeliveryMethod() == DeliveryMethod.delivery) {
+            throw new BadRequestException("Marca primero el envío del pedido a domicilio");
         }
     }
 
@@ -425,52 +483,7 @@ public class OrderService {
     }
 
     /**
-     * Confirma el pago de una orden (vía webhook de pasarela o conciliación bancaria).
-     * Transiciona la orden a 'paid', el pago a 'approved' y las reservas de inventario a 'consumed'.
-     */
-    @Transactional
-    public Order confirmOrderPayment(UUID orderId, String providerTransactionId, java.util.Map<String, Object> providerPayload) {
-        Order order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new ResourceNotFoundException("Pedido no encontrado con ID: " + orderId));
-
-        if (order.getStatus() == OrderStatus.paid || order.getStatus() == OrderStatus.completed) {
-            log.info("El pedido {} ya se encuentra confirmado/pagado. Idempotencia aplicada.", orderId);
-            return order;
-        }
-
-        order.setStatus(OrderStatus.paid);
-        order.setPaymentStatus(PaymentStatus.approved);
-
-        // Actualizar registro de pago
-        List<Payment> payments = paymentRepository.findByOrderId(orderId);
-        if (!payments.isEmpty()) {
-            Payment payment = payments.get(0);
-            payment.setStatus(PaymentStatus.approved);
-            if (providerTransactionId != null) {
-                payment.setProviderTransactionId(providerTransactionId);
-            }
-            if (providerPayload != null) {
-                payment.setProviderPayload(providerPayload);
-            }
-            paymentRepository.save(payment);
-        }
-
-        // Consolidar reservas de inventario
-        List<InventoryReservation> reservations = inventoryReservationRepository.findByOrderId(orderId);
-        for (InventoryReservation res : reservations) {
-            if (res.getStatus() == ReservationStatus.active) {
-                res.setStatus(ReservationStatus.consumed);
-            }
-        }
-        inventoryReservationRepository.saveAll(reservations);
-
-        Order saved = orderRepository.saveAndFlush(order);
-        log.info("Pedido {} confirmado exitosamente tras verificación de pago.", orderId);
-        return saved;
-    }
-
-    /**
-     * Cancela o revierte una orden por fallo en pasarela, rechazo o expiración.
+     * Cancela o revierte una orden por decisión administrativa o expiración de la reserva.
      * Transiciona la orden a 'cancelled', el pago a 'rejected', las reservas a 'released'
      * y REVIERTE físicamente el stock de cada variante reservada.
      */
@@ -562,6 +575,16 @@ public class OrderService {
         return expired.size();
     }
 
+    private static String fingerprint(OrderCreateRequest request) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(request.toString().getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private DeliveryMethod parseDeliveryMethod(String method) {
         if (method == null || method.isBlank()) {
             throw new BadRequestException("El método de entrega es requerido ('delivery' o 'pickup')");
@@ -576,13 +599,11 @@ public class OrderService {
 
     private PaymentMethod parsePaymentMethod(String method) {
         if (method == null || method.isBlank()) {
-            throw new BadRequestException("El método de pago es requerido ('payphone' o 'transferencia')");
+            throw new BadRequestException("El método de pago es requerido ('transferencia')");
         }
-        String clean = method.trim().toLowerCase();
-        return switch (clean) {
-            case "payphone" -> PaymentMethod.payphone;
+        return switch (method.trim().toLowerCase()) {
             case "transferencia", "transfer", "bank_transfer" -> PaymentMethod.bank_transfer;
-            default -> throw new BadRequestException("Método de pago desconocido: '" + method + "'. Valores permitidos: 'payphone', 'transferencia'");
+            default -> throw new BadRequestException("Método de pago desconocido: '" + method + "'. Valor permitido: 'transferencia'");
         };
     }
 }

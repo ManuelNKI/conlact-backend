@@ -90,6 +90,12 @@ public class Order {
     @Column(name = "expires_at")
     private OffsetDateTime expiresAt;
 
+    @Column(name = "idempotency_key", length = 100, updatable = false)
+    private String idempotencyKey;
+
+    @Column(name = "request_fingerprint", length = 64, updatable = false)
+    private String requestFingerprint;
+
     @Column(name = "administrative_notes")
     private String administrativeNotes;
 
