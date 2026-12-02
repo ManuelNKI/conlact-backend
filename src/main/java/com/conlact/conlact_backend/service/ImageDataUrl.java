@@ -42,6 +42,16 @@ public final class ImageDataUrl {
         }
     }
 
+    /** Igual que {@link #decode(String)}, pero limitando los formatos admitidos (p. ej. los del bucket de productos). */
+    public static Decoded decode(String dataUrl, java.util.Set<String> allowedMimes) {
+        Decoded decoded = decode(dataUrl);
+        if (!allowedMimes.contains(decoded.mime())) {
+            throw new BadRequestException("Formato no admitido para esta imagen. Usa " + allowedMimes.stream().sorted()
+                    .map(m -> m.substring(6).toUpperCase()).collect(java.util.stream.Collectors.joining(", ")) + ".");
+        }
+        return decoded;
+    }
+
     public static Decoded decode(String dataUrl) {
         if (dataUrl == null || dataUrl.length() > MAX_BYTES * 2) {
             throw new BadRequestException("Imagen incrustada inválida o mayor de 5 MB.");

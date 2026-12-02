@@ -175,6 +175,25 @@ class OrderTransactionalFlowIntegrationTest extends AdminApiIntegrationSupport {
     }
 
     @Test
+    @DisplayName("Cancelar un pedido ya pagado devuelve el stock (la reserva consumida también se libera)")
+    void testCancellingPaidOrderRestoresStock() throws Exception {
+        int initialStock = jdbc.queryForObject("SELECT stock FROM public.product_variants WHERE id = ?::uuid", Integer.class, VARIANT_ID);
+        Map<String, Object> orderPayload = Map.of(
+                "cliente", Map.of("nombre", "Cliente Pagado", "cedula_ruc", "0999999999", "telefono", "0991234567"),
+                "metodo_entrega", "pickup", "metodo_pago", "transferencia",
+                "items", List.of(Map.of("variante_id", VARIANT_ID, "cantidad", 4)));
+        String orderId = json(request(HttpMethod.POST, "/api/pedidos", orderPayload, null)).path("id").asText();
+
+        assertThat(request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado", Map.of("nuevo_estado", "paid"), token).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado", Map.of("nuevo_estado", "preparing"), token).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(request(HttpMethod.PATCH, "/api/admin/pedidos/" + orderId + "/estado",
+                Map.of("nuevo_estado", "cancelled", "nota", "Cliente desistió"), token).getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        assertThat(jdbc.queryForObject("SELECT stock FROM public.product_variants WHERE id = ?::uuid", Integer.class, VARIANT_ID)).isEqualTo(initialStock);
+        assertThat(jdbc.queryForObject("SELECT status FROM public.inventory_reservations WHERE order_id = ?::uuid", String.class, orderId)).isEqualTo("released");
+    }
+
+    @Test
     @DisplayName("Transiciones: cancelar sin motivo y saltar la verificación del pago se rechazan")
     void testInvalidTransitionsAreRejected() throws Exception {
         Map<String, Object> orderPayload = Map.of(

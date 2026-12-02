@@ -518,7 +518,8 @@ public class OrderService {
         // Liberar reservas de inventario y RESTITUIR stock físico
         List<InventoryReservation> reservations = inventoryReservationRepository.findByOrderId(orderId);
         for (InventoryReservation res : reservations) {
-            if (res.getStatus() == ReservationStatus.active) {
+            // Una reserva ya consumida (pedido pagado) también se devuelve: la cancelación solo es posible antes del envío.
+            if (res.getStatus() == ReservationStatus.active || res.getStatus() == ReservationStatus.consumed) {
                 res.setStatus(ReservationStatus.released);
                 ProductVariant variant = res.getProductVariant();
                 if (variant != null) {

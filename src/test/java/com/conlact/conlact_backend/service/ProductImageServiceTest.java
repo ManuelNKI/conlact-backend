@@ -84,6 +84,35 @@ class ProductImageServiceTest {
     }
 
     @Test
+    @DisplayName("Subida de foto: repetir la misma imagen no duplica ni falla")
+    void shouldBeIdempotentWhenSameImageIsUploadedTwice() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+        ProductImage existing = ProductImage.builder().id(UUID.randomUUID()).product(product).storagePath("x/y.png").sortOrder(0).build();
+        when(productImageRepository.findByProductIdAndStoragePath(eq(productId), any())).thenReturn(Optional.of(existing));
+        when(storage.getPublicUrl(eq(bucket), any())).thenReturn("https://supabase.co/y.png");
+
+        ProductImageResponse response = service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest(PNG_1X1, null, null));
+
+        assertThat(response.id()).isEqualTo(existing.getId());
+        verify(storage, never()).upload(any(), any(), any(), any());
+        verify(productImageRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Subida de foto: un GIF se rechaza con 400 porque el bucket de productos no lo admite")
+    void shouldRejectGifForProductPhotos() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+
+        assertThatThrownBy(() -> service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest(
+                        "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", null, null)))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("JPEG");
+        verify(storage, never()).upload(any(), any(), any(), any());
+    }
+
+    @Test
     @DisplayName("Subida de foto: rechaza imágenes con firma inválida sin tocar el storage")
     void shouldRejectInvalidImageBeforeUploading() {
         when(productRepository.findById(productId)).thenReturn(Optional.of(product));
