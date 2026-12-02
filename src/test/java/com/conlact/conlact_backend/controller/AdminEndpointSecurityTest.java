@@ -2,6 +2,7 @@ package com.conlact.conlact_backend.controller;
 
 import com.conlact.conlact_backend.config.CorsConfig;
 import com.conlact.conlact_backend.config.SecurityConfig;
+import com.conlact.conlact_backend.repository.AuthSessionRepository;
 import com.conlact.conlact_backend.repository.ProfileRepository;
 import com.conlact.conlact_backend.security.JwtAuthenticationFilter;
 import com.conlact.conlact_backend.security.JwtAuthenticationEntryPoint;
@@ -27,6 +28,7 @@ class AdminEndpointSecurityTest {
     @Autowired private MockMvc mvc;
     @MockitoBean private JwtTokenProvider jwtTokenProvider;
     @MockitoBean private ProfileRepository profileRepository;
+    @MockitoBean private AuthSessionRepository authSessionRepository;
     @MockitoBean private TestimonialService testimonialService;
     @MockitoBean private AdminProductService adminProductService;
     @MockitoBean private ProductVariantService productVariantService;

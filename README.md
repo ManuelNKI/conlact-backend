@@ -55,7 +55,7 @@ Edita el archivo recién creado `.env` con las credenciales de tu proyecto de Su
 # Configuración Supabase
 # ------------------------------------------------------------------------------
 SUPABASE_URL=https://tu-proyecto.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=sb_secret_tu_clave_secreta
+SUPABASE_SERVICE_ROLE_KEY=sb_sec_tu_secret_key_aqui
 SUPABASE_JWT_PUBLIC_KEY=f037aa7c-1631-49f4-9f86-78cee67948e2
 SUPABASE_JWT_ISSUER=https://tu-proyecto.supabase.co/auth/v1
 
@@ -158,7 +158,7 @@ Para ejecutar pruebas individuales de seguridad, storage o integración en vivo:
 | `[BE-16]` | Asociaciones, Testimonios y Fotos | `.\mvnw.cmd test "-Dtest=TestimonialControllerTest,AdminTestimonialControllerTest,TestimonialIntegrationTest,AssociationIntegrationTest"` |
 | `[BE-21]` | Estrés de Inventario y Catálogo | `.\mvnw.cmd test "-Dtest=InventoryConcurrencyStressIntegrationTest,CatalogComprehensiveIntegrationTest"` |
 | `[BE-26]` | Recetas, Turismo y Contacto (SMTP Mock) | `.\mvnw.cmd test "-Dtest=RecipeIntegrationTest,TouristAttractionIntegrationTest,ContactSmtpMockIntegrationTest"` |
-| `[BE-31]` | Flujo Transaccional, Webhooks y Auditoría Financiera | `.\mvnw.cmd test "-Dtest=FinancialAuditOrderTest,OrderTransactionalFlowIntegrationTest"` |
+| `[BE-31]` | Flujo Transaccional y Auditoría Financiera | `.\mvnw.cmd test "-Dtest=FinancialAuditOrderTest,OrderTransactionalFlowIntegrationTest"` |
 
 ### Colecciones Postman con Newman CLI
 Las colecciones están en `docs/postman/`. Ejecutar con el servidor levantado en `:8080`:

@@ -57,6 +57,72 @@ class ProductImageServiceTest {
                 .build();
     }
 
+    private static final String PNG_1X1 = "data:image/png;base64,"
+            + "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    @Test
+    @DisplayName("Subida de foto: se guarda en el bucket de productos y se registra como principal")
+    void shouldUploadDataUrlToStorageAndRegisterIt() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+        when(productImageRepository.existsByProductIdAndStoragePath(eq(productId), any())).thenReturn(false);
+        when(productImageRepository.findByProductIdOrderBySortOrderAscIdAsc(productId)).thenReturn(Collections.emptyList());
+        when(productImageRepository.save(any(ProductImage.class))).thenAnswer(invocation -> {
+            ProductImage img = invocation.getArgument(0);
+            img.setId(UUID.randomUUID());
+            img.setCreatedAt(OffsetDateTime.now());
+            return img;
+        });
+        when(storage.getPublicUrl(eq(bucket), any())).thenReturn("https://supabase.co/foto.png");
+
+        ProductImageResponse response = service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest(PNG_1X1, null, null));
+
+        ArgumentCaptor<String> path = ArgumentCaptor.forClass(String.class);
+        verify(storage).upload(eq(bucket), path.capture(), any(byte[].class), eq("image/png"));
+        assertThat(path.getValue()).startsWith(productId + "/").endsWith(".png");
+        assertThat(response.isPrimary()).isTrue();
+    }
+
+    @Test
+    @DisplayName("Subida de foto: repetir la misma imagen no duplica ni falla")
+    void shouldBeIdempotentWhenSameImageIsUploadedTwice() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+        ProductImage existing = ProductImage.builder().id(UUID.randomUUID()).product(product).storagePath("x/y.png").sortOrder(0).build();
+        when(productImageRepository.findByProductIdAndStoragePath(eq(productId), any())).thenReturn(Optional.of(existing));
+        when(storage.getPublicUrl(eq(bucket), any())).thenReturn("https://supabase.co/y.png");
+
+        ProductImageResponse response = service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest(PNG_1X1, null, null));
+
+        assertThat(response.id()).isEqualTo(existing.getId());
+        verify(storage, never()).upload(any(), any(), any(), any());
+        verify(productImageRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Subida de foto: un GIF se rechaza con 400 porque el bucket de productos no lo admite")
+    void shouldRejectGifForProductPhotos() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+
+        assertThatThrownBy(() -> service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest(
+                        "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", null, null)))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("JPEG");
+        verify(storage, never()).upload(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("Subida de foto: rechaza imágenes con firma inválida sin tocar el storage")
+    void shouldRejectInvalidImageBeforeUploading() {
+        when(productRepository.findById(productId)).thenReturn(Optional.of(product));
+
+        assertThatThrownBy(() -> service.uploadProductImage(productId,
+                new com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest("data:image/png;base64,AAAA", null, null)))
+                .isInstanceOf(BadRequestException.class);
+        verify(storage, never()).upload(any(), any(), any(), any());
+    }
+
     @Test
     @DisplayName("BE-20: La primera imagen agregada es automáticamente la principal (sort_order = 0, is_primary = true)")
     void shouldMakeFirstImagePrimaryAutomatically() {

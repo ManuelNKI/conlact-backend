@@ -17,6 +17,8 @@ public interface ProductImageRepository extends JpaRepository<ProductImage, UUID
 
     boolean existsByProductIdAndStoragePath(UUID productId, String storagePath);
 
+    Optional<ProductImage> findByProductIdAndStoragePath(UUID productId, String storagePath);
+
     long countByProductId(UUID productId);
 
     void deleteByProductId(UUID productId);

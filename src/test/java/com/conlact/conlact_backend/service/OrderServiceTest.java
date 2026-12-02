@@ -95,6 +95,157 @@ class OrderServiceTest {
                 .build();
     }
 
+    private OrderCreateRequest pickupRequest(UUID variantId, int quantity) {
+        return OrderCreateRequest.builder()
+                .customer(OrderCreateRequest.CustomerDto.builder()
+                        .name("Ana Gómez").taxId("1801234567").phone("+593987654321").build())
+                .deliveryMethod("pickup")
+                .paymentMethod("transferencia")
+                .items(List.of(OrderCreateRequest.OrderItemRequest.builder()
+                        .variantId(variantId).quantity(quantity).build()))
+                .build();
+    }
+
+    private Order orderIn(OrderStatus status, DeliveryMethod method) {
+        UUID id = UUID.randomUUID();
+        Order order = Order.builder().id(id).orderNumber(1L).status(status).deliveryMethod(method).build();
+        when(orderRepository.findById(id)).thenReturn(Optional.of(order));
+        return order;
+    }
+
+    private com.conlact.conlact_backend.dto.order.OrderStatusUpdateRequest statusRequest(String target, String notes, String expected) {
+        return com.conlact.conlact_backend.dto.order.OrderStatusUpdateRequest.builder()
+                .newStatus(target).administrativeNotes(notes).expectedStatus(expected).build();
+    }
+
+    @Test
+    @DisplayName("Pedido: rechaza el precio unitario que el cliente vio si cambió")
+    void shouldRejectCreateWhenPriceChanged() {
+        Product product = createProduct("Queso Fresco");
+        ProductVariant variant = createVariant(product, "LIND-500", new BigDecimal("3.25"), 20);
+        when(productVariantRepository.findById(variant.getId())).thenReturn(Optional.of(variant));
+
+        OrderCreateRequest request = OrderCreateRequest.builder()
+                .customer(OrderCreateRequest.CustomerDto.builder()
+                        .name("Ana Gómez").taxId("1801234567").phone("+593987654321").build())
+                .deliveryMethod("pickup").paymentMethod("transferencia")
+                .items(List.of(OrderCreateRequest.OrderItemRequest.builder()
+                        .variantId(variant.getId()).quantity(1).unitPrice(new BigDecimal("2.99")).build()))
+                .build();
+
+        assertThatThrownBy(() -> orderService.createOrder(request))
+                .isInstanceOf(com.conlact.conlact_backend.exception.ConflictException.class)
+                .hasMessageContaining("precio");
+        assertThat(variant.getStock()).isEqualTo(20);
+    }
+
+    @Test
+    @DisplayName("Estado: responde conflicto si otro operador ya cambió el pedido")
+    void shouldRejectStatusChangeWhenExpectedStatusIsStale() {
+        Order order = orderIn(OrderStatus.paid, DeliveryMethod.pickup);
+
+        assertThatThrownBy(() -> orderService.updateOrderStatus(order.getId(), statusRequest("preparing", null, "pending"), null))
+                .isInstanceOf(com.conlact.conlact_backend.exception.ConflictException.class);
+    }
+
+    @Test
+    @DisplayName("Estado: cancelar exige indicar el motivo")
+    void shouldRequireNoteWhenCancelling() {
+        Order order = orderIn(OrderStatus.pending, DeliveryMethod.pickup);
+
+        assertThatThrownBy(() -> orderService.updateOrderStatus(order.getId(), statusRequest("cancelled", "  ", null), null))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("motivo");
+    }
+
+    @Test
+    @DisplayName("Estado: un retiro en planta no puede marcarse como enviado")
+    void shouldRejectShippingForPickupOrder() {
+        Order order = orderIn(OrderStatus.preparing, DeliveryMethod.pickup);
+
+        assertThatThrownBy(() -> orderService.updateOrderStatus(order.getId(), statusRequest("shipped", null, null), null))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("retiro");
+    }
+
+    @Test
+    @DisplayName("Estado: un envío a domicilio no pasa de preparación a entregado sin enviarse")
+    void shouldRejectCompletingDeliveryBeforeShipping() {
+        Order order = orderIn(OrderStatus.preparing, DeliveryMethod.delivery);
+
+        assertThatThrownBy(() -> orderService.updateOrderStatus(order.getId(), statusRequest("completed", null, null), null))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessageContaining("envío");
+    }
+
+    @Test
+    @DisplayName("Idempotencia: un reintento con la misma clave devuelve el pedido sin descontar stock otra vez")
+    void shouldReturnExistingOrderOnIdempotentRetry() {
+        Product product = createProduct("Queso Fresco");
+        ProductVariant variant = createVariant(product, "LIND-500", new BigDecimal("3.25"), 20);
+        when(productVariantRepository.findById(variant.getId())).thenReturn(Optional.of(variant));
+        when(orderRepository.findByIdempotencyKey("key-1")).thenReturn(Optional.empty());
+        when(orderRepository.saveAndFlush(any(Order.class))).thenAnswer(invocation -> {
+            Order order = invocation.getArgument(0);
+            order.setId(UUID.randomUUID());
+            order.setOrderNumber(1L);
+            return order;
+        });
+
+        OrderCreateRequest request = pickupRequest(variant.getId(), 2);
+        OrderCreateResponse first = orderService.createOrder(request, "key-1");
+
+        org.mockito.ArgumentCaptor<Order> captor = org.mockito.ArgumentCaptor.forClass(Order.class);
+        verify(orderRepository).saveAndFlush(captor.capture());
+        Order saved = captor.getValue();
+        assertThat(saved.getIdempotencyKey()).isEqualTo("key-1");
+        when(orderRepository.findByIdempotencyKey("key-1")).thenReturn(Optional.of(saved));
+
+        OrderCreateResponse second = orderService.createOrder(request, "key-1");
+
+        assertThat(second.id()).isEqualTo(first.id());
+        assertThat(variant.getStock()).isEqualTo(18); // solo se descontó una vez
+        verify(orderRepository, org.mockito.Mockito.times(1)).saveAndFlush(any(Order.class));
+    }
+
+    @Test
+    @DisplayName("Idempotencia: la misma clave con datos distintos responde conflicto")
+    void shouldRejectIdempotencyKeyReusedWithDifferentData() {
+        UUID variantId = UUID.randomUUID();
+        Order existing = Order.builder()
+                .id(UUID.randomUUID())
+                .status(com.conlact.conlact_backend.entity.enums.OrderStatus.pending)
+                .paymentMethod(com.conlact.conlact_backend.entity.enums.PaymentMethod.bank_transfer)
+                .idempotencyKey("key-1")
+                .requestFingerprint("otra-huella")
+                .build();
+        when(orderRepository.findByIdempotencyKey("key-1")).thenReturn(Optional.of(existing));
+
+        assertThatThrownBy(() -> orderService.createOrder(pickupRequest(variantId, 1), "key-1"))
+                .isInstanceOf(com.conlact.conlact_backend.exception.ConflictException.class);
+        verify(productVariantRepository, org.mockito.Mockito.never()).save(any());
+    }
+
+    @Test
+    @DisplayName("La reserva de stock dura 24 horas por defecto")
+    void shouldReserveStockFor24HoursByDefault() {
+        Product product = createProduct("Queso Fresco");
+        ProductVariant variant = createVariant(product, "LIND-500", new BigDecimal("3.25"), 20);
+        when(productVariantRepository.findById(variant.getId())).thenReturn(Optional.of(variant));
+        when(orderRepository.saveAndFlush(any(Order.class))).thenAnswer(invocation -> {
+            Order order = invocation.getArgument(0);
+            order.setId(UUID.randomUUID());
+            order.setOrderNumber(2L);
+            return order;
+        });
+
+        OrderCreateResponse response = orderService.createOrder(pickupRequest(variant.getId(), 1));
+
+        assertThat(response.expiresAt())
+                .isAfter(java.time.OffsetDateTime.now().plusHours(23))
+                .isBefore(java.time.OffsetDateTime.now().plusHours(25));
+    }
+
     @Test
     @DisplayName("BE-29: Debe crear exitosamente un pedido a domicilio con reserva de stock y cálculo de flete")
     void shouldCreateOrderDeliverySuccessfully() {
@@ -129,7 +280,7 @@ class OrderServiceTest {
                         .build())
                 .deliveryMethod("delivery")
                 .shippingZoneId(zoneId)
-                .paymentMethod("payphone")
+                .paymentMethod("transferencia")
                 .clientNotes("Dejar en garita")
                 .items(List.of(
                         OrderCreateRequest.OrderItemRequest.builder()
@@ -147,8 +298,7 @@ class OrderServiceTest {
         assertThat(response.shippingCost()).isEqualByComparingTo("2.50");
         assertThat(response.total()).isEqualByComparingTo("9.00"); // 6.50 + 2.50
         assertThat(response.status()).isEqualTo("pending");
-        assertThat(response.paymentMethod()).isEqualTo("payphone");
-        assertThat(response.payphoneUrl()).contains("payphone.com.ec");
+        assertThat(response.paymentMethod()).isEqualTo("transferencia");
         assertThat(response.expiresAt()).isNotNull();
 
         // Verificar que el stock físico de la variante fue descontado de 20 a 18
@@ -197,7 +347,6 @@ class OrderServiceTest {
         assertThat(response.subtotal()).isEqualByComparingTo("6.50");
         assertThat(response.total()).isEqualByComparingTo("6.50");
         assertThat(response.paymentMethod()).isEqualTo("transferencia");
-        assertThat(response.payphoneUrl()).isNull();
         assertThat(variant.getStock()).isEqualTo(9);
     }
 
@@ -216,7 +365,7 @@ class OrderServiceTest {
                         .phone("+593991112233")
                         .build())
                 .deliveryMethod("pickup")
-                .paymentMethod("payphone")
+                .paymentMethod("transferencia")
                 .items(List.of(
                         OrderCreateRequest.OrderItemRequest.builder()
                                 .variantId(variant.getId())
@@ -243,7 +392,7 @@ class OrderServiceTest {
                         .build())
                 .deliveryMethod("delivery")
                 .shippingZoneId(null) // Falta zona
-                .paymentMethod("payphone")
+                .paymentMethod("transferencia")
                 .items(List.of())
                 .build();
 
@@ -253,13 +402,13 @@ class OrderServiceTest {
     }
 
     @Test
-    @DisplayName("BE-33: Transición exitosa de PENDIENTE a EN_PREPARACION registrando auditoría en audit_log")
-    void shouldTransitionOrderPendingToPreparingAndRecordAuditLog() {
+    @DisplayName("BE-33: Transición exitosa de PAGADO a EN_PREPARACION registrando auditoría en audit_log")
+    void shouldTransitionOrderPaidToPreparingAndRecordAuditLog() {
         UUID orderId = UUID.randomUUID();
         Order order = Order.builder()
                 .id(orderId)
                 .orderNumber(10042L)
-                .status(OrderStatus.pending)
+                .status(OrderStatus.paid)
                 .customerName("María Morales")
                 .customerEmail("maria@example.com")
                 .subtotal(new BigDecimal("10.00"))
@@ -289,7 +438,7 @@ class OrderServiceTest {
         assertThat(response).isNotNull();
         assertThat(response.id()).isEqualTo(orderId);
         assertThat(response.orderNumber()).isEqualTo(10042L);
-        assertThat(response.previousStatus()).isEqualTo("pending");
+        assertThat(response.previousStatus()).isEqualTo("paid");
         assertThat(response.currentStatus()).isEqualTo("preparing");
         assertThat(response.administrativeNotes()).contains("Transferencia Banco Pichincha #458921");
 
@@ -297,7 +446,7 @@ class OrderServiceTest {
             assertThat(audit.getEntityName()).isEqualTo("orders");
             assertThat(audit.getEntityId()).isEqualTo(orderId.toString());
             assertThat(audit.getAction()).isEqualTo("ORDER_STATUS_UPDATE");
-            assertThat(audit.getOldData().get("status")).isEqualTo("pending");
+            assertThat(audit.getOldData().get("status")).isEqualTo("paid");
             assertThat(audit.getNewData().get("status")).isEqualTo("preparing");
             assertThat(audit.getNewData().get("usuario")).isEqualTo("admin@conlact.org");
             assertThat(audit.getNewData().get("rol")).isEqualTo("admin");
@@ -322,7 +471,7 @@ class OrderServiceTest {
                 .shippingCost(BigDecimal.ZERO)
                 .total(new BigDecimal("6.50"))
                 .deliveryMethod(DeliveryMethod.pickup)
-                .paymentMethod(PaymentMethod.payphone)
+                .paymentMethod(PaymentMethod.bank_transfer)
                 .build();
 
         InventoryReservation reservation = InventoryReservation.builder()

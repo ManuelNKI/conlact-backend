@@ -1,6 +1,7 @@
 package com.conlact.conlact_backend.service;
 
 import com.conlact.conlact_backend.dto.product.image.ProductImageCreateRequest;
+import com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageReorderItemRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageResponse;
 import com.conlact.conlact_backend.entity.Product;
@@ -100,6 +101,27 @@ public class ProductImageService {
         ProductImage saved = productImageRepository.save(newImage);
 
         return toResponse(saved);
+    }
+
+    /** Guarda la imagen en el bucket de productos y la registra en la galería del producto. */
+    private static final Set<String> PRODUCT_IMAGE_TYPES = Set.of("image/jpeg", "image/png", "image/webp");
+
+    @Transactional
+    public ProductImageResponse uploadProductImage(UUID productId, ProductImageUploadRequest request) {
+        findProduct(productId);
+        // El bucket de productos solo admite estos formatos; se valida antes de llamar al storage.
+        ImageDataUrl.Decoded image = ImageDataUrl.decode(request.dataUrl(), PRODUCT_IMAGE_TYPES);
+        String path = productId + "/" + image.hash().substring(0, 24) + "." + image.extension();
+        Optional<ProductImage> existing = productImageRepository.findByProductIdAndStoragePath(productId, path);
+        if (existing.isPresent()) {
+            // La misma imagen ya está en la galería: no se duplica ni falla; solo se promueve si se pidió como principal.
+            if (Boolean.TRUE.equals(request.isPrimary()) && !existing.get().isPrimary()) {
+                return setPrimaryImage(productId, existing.get().getId());
+            }
+            return toResponse(existing.get());
+        }
+        storage.upload(productBucket, path, image.bytes(), image.mime());
+        return addProductImage(productId, new ProductImageCreateRequest(path, request.altText(), null, request.isPrimary()));
     }
 
     @Transactional

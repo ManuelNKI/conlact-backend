@@ -351,6 +351,8 @@ create table public.orders (
     payment_status public.payment_status not null default 'pending',
     status public.order_status not null default 'pending',
     expires_at timestamptz,
+    idempotency_key text,
+    request_fingerprint text,
     administrative_notes text,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
@@ -371,6 +373,7 @@ create table public.orders (
 
 create index idx_orders_status on public.orders(status);
 create index idx_orders_payment_status on public.orders(payment_status);
+create unique index uq_orders_idempotency_key on public.orders(idempotency_key) where idempotency_key is not null;
 create index idx_orders_created_at on public.orders(created_at desc);
 
 create trigger trg_orders_updated_at
@@ -1094,3 +1097,17 @@ create table if not exists public.auth_rate_limits (
     constraint uq_auth_rate_scope_key unique (scope, key_hash)
 );
 commit;
+
+-- Ajustes de comercio (datos bancarios) e imágenes de contenido del CMS.
+CREATE TABLE IF NOT EXISTS public.commerce_settings (
+    id text primary key,
+    content_json jsonb not null,
+    updated_at timestamptz not null default now()
+);
+
+CREATE TABLE IF NOT EXISTS public.content_images (
+    id text primary key,
+    mime text not null,
+    bytes bytea not null,
+    created_at timestamptz not null default now()
+);

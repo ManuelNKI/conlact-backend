@@ -102,7 +102,7 @@ public class OrderStatusAuditIntegrationTest extends BaseIntegrationTest {
     @Test
     @DisplayName("BE-33: Transición de estado vía PATCH registra cambios en audit_log y actualiza la orden")
     void testAdminOrderStatusTransitionAndAuditLogging() {
-        // 1. Crear pedido inicial en estado PENDIENTE
+        // 1. Crear pedido inicial en estado PAGADO
         Order order = Order.builder()
                 .customerName("María Morales")
                 .customerTaxId("1801234567")
@@ -113,7 +113,7 @@ public class OrderStatusAuditIntegrationTest extends BaseIntegrationTest {
                 .subtotal(new BigDecimal("25.00"))
                 .shippingCost(BigDecimal.ZERO)
                 .total(new BigDecimal("25.00"))
-                .status(OrderStatus.pending)
+                .status(OrderStatus.paid)
                 .build();
 
         Order saved = orderRepository.saveAndFlush(order);
@@ -139,7 +139,7 @@ public class OrderStatusAuditIntegrationTest extends BaseIntegrationTest {
         OrderStatusUpdateResponse body = response.getBody();
         assertThat(body).isNotNull();
         assertThat(body.id()).isEqualTo(orderId);
-        assertThat(body.previousStatus()).isEqualTo("pending");
+        assertThat(body.previousStatus()).isEqualTo("paid");
         assertThat(body.currentStatus()).isEqualTo("preparing");
         assertThat(body.administrativeNotes()).contains("Transferencia Banco Pichincha #458921");
 
@@ -168,7 +168,7 @@ public class OrderStatusAuditIntegrationTest extends BaseIntegrationTest {
         assertThat(auditRow.get("entity_name")).isEqualTo("orders");
         assertThat(auditRow.get("entity_id")).isEqualTo(orderId.toString());
         assertThat(auditRow.get("action")).isEqualTo("ORDER_STATUS_UPDATE");
-        assertThat(auditRow.get("old_status")).isEqualTo("pending");
+        assertThat(auditRow.get("old_status")).isEqualTo("paid");
         assertThat(auditRow.get("new_status")).isEqualTo("preparing");
         assertThat(auditRow.get("audit_user")).isEqualTo("admin@conlact.org");
         assertThat(auditRow.get("audit_role")).isEqualTo("admin");

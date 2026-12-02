@@ -20,8 +20,6 @@ public record OrderCreateResponse(
         String status,
         @JsonProperty("metodo_pago")
         String paymentMethod,
-        @JsonProperty("payphone_url")
-        String payphoneUrl,
         @JsonProperty("reserva_expira_en")
         OffsetDateTime expiresAt
 ) {}

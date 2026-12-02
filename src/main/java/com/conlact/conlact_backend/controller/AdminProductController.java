@@ -5,6 +5,7 @@ import com.conlact.conlact_backend.dto.product.AdminProductResponse;
 import com.conlact.conlact_backend.dto.variant.ProductVariantCreateRequest;
 import com.conlact.conlact_backend.dto.variant.ProductVariantResponse;
 import com.conlact.conlact_backend.dto.product.image.ProductImageCreateRequest;
+import com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageReorderRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageResponse;
 import com.conlact.conlact_backend.service.AdminProductService;
@@ -81,6 +82,12 @@ public class AdminProductController {
     public ResponseEntity<ProductImageResponse> addProductImage(
             @PathVariable UUID id, @Valid @RequestBody ProductImageCreateRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(productImageService.addProductImage(id, request));
+    }
+
+    @PostMapping({"/{id}/imagenes/archivo", "/{id}/images/upload"})
+    public ResponseEntity<ProductImageResponse> uploadProductImage(
+            @PathVariable UUID id, @Valid @RequestBody ProductImageUploadRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(productImageService.uploadProductImage(id, request));
     }
 
     @PatchMapping({"/{id}/imagenes/{imageId}/principal", "/{id}/images/{imageId}/primary", "/{id}/imagenes/{imageId}/portada"})

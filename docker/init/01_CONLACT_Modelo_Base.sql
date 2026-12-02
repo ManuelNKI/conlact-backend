@@ -346,6 +346,8 @@ create table public.orders (
     payment_status public.payment_status not null default 'pending',
     status public.order_status not null default 'pending',
     expires_at timestamptz,
+    idempotency_key text,
+    request_fingerprint text,
     administrative_notes text,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
@@ -366,6 +368,7 @@ create table public.orders (
 
 create index idx_orders_status on public.orders(status);
 create index idx_orders_payment_status on public.orders(payment_status);
+create unique index uq_orders_idempotency_key on public.orders(idempotency_key) where idempotency_key is not null;
 create index idx_orders_created_at on public.orders(created_at desc);
 
 create trigger trg_orders_updated_at
