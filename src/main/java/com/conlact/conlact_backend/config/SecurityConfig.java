@@ -73,15 +73,20 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/testimonials/**", "/api/testimonios/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/shipping-zones/**", "/api/zonas-envio/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/paginas/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/media/*").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/capacitacion/**").permitAll()
+
+                        // Datos bancarios: lectura pública, edición solo para administradores
+                        .requestMatchers(HttpMethod.PUT, "/api/pedidos/banco", "/api/orders/bank").hasRole("ADMIN")
+
+                        // El seguimiento por número secuencial permite enumerar pedidos: solo administradores.
+                        // Los clientes consultan por el UUID completo (GET /api/pedidos/{id}).
+                        .requestMatchers(HttpMethod.GET, "/api/orders/track/**", "/api/pedidos/track/**").hasRole("ADMIN")
 
                         // Checkout y Formulario de Contacto (Públicos para clientes finales)
                         .requestMatchers(HttpMethod.POST, "/api/orders", "/api/pedidos").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/orders/**", "/api/pedidos/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/contact", "/api/contacto").permitAll()
-
-                        // Webhooks de pasarelas de pago (PayPhone u otros)
-                        .requestMatchers(HttpMethod.POST, "/api/webhooks/**").permitAll()
 
                         // Usuarios y confirmación de pagos quedan solo en admin. El editor entra al CMS ya anotado.
                         .requestMatchers("/api/admin/usuarios/**", "/api/admin/users/**").hasRole("ADMIN")
@@ -98,6 +103,7 @@ public class SecurityConfig {
                                 "/api/admin/paginas/**",
                                 "/api/admin/contenidos/**",
                                 "/api/admin/secciones/**",
+                                "/api/admin/media/**",
                                 "/api/admin/recetas/**",
                                 "/api/admin/recipes/**",
                                 "/api/admin/turismo/**",

@@ -1,6 +1,7 @@
 package com.conlact.conlact_backend.service;
 
 import com.conlact.conlact_backend.dto.product.image.ProductImageCreateRequest;
+import com.conlact.conlact_backend.dto.product.image.ProductImageUploadRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageReorderItemRequest;
 import com.conlact.conlact_backend.dto.product.image.ProductImageResponse;
 import com.conlact.conlact_backend.entity.Product;
@@ -100,6 +101,16 @@ public class ProductImageService {
         ProductImage saved = productImageRepository.save(newImage);
 
         return toResponse(saved);
+    }
+
+    /** Guarda la imagen en el bucket de productos y la registra en la galería del producto. */
+    @Transactional
+    public ProductImageResponse uploadProductImage(UUID productId, ProductImageUploadRequest request) {
+        findProduct(productId);
+        ImageDataUrl.Decoded image = ImageDataUrl.decode(request.dataUrl());
+        String path = productId + "/" + image.hash().substring(0, 24) + "." + image.extension();
+        storage.upload(productBucket, path, image.bytes(), image.mime());
+        return addProductImage(productId, new ProductImageCreateRequest(path, request.altText(), null, request.isPrimary()));
     }
 
     @Transactional
